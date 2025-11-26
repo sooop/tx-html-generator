@@ -55,15 +55,15 @@ class VariableProcessor:
     def normalize_variables(text: str) -> str:
         """
         {변수명} → |!#-변수명| 변환
-        
+
         Args:
             text: 입력 텍스트
-            
+
         Returns:
             변수가 정규화된 텍스트
         """
-        # {변수명} 패턴을 |!#-변수명|으로 변환
-        pattern = r'\{([a-zA-Z0-9_가-힣]+)\}'
+        # {변수명} 패턴을 |!#-변수명|으로 변환 (하이픈, 점 포함)
+        pattern = r'\{([a-zA-Z0-9_가-힣.\-]+)\}'
         return re.sub(pattern, r'|!#-\1|', text)
 
 
@@ -72,8 +72,8 @@ class BaseMarkdownParser:
 
     def escape_html(self, text: str) -> str:
         """HTML 특수문자 이스케이프 (변수는 제외)"""
-        # 변수 패턴 임시 치환
-        var_pattern = r'\|!#-[a-zA-Z0-9_가-힣]+\|'
+        # 변수 패턴 임시 치환 (하이픈, 점 포함)
+        var_pattern = r'\|!#-[a-zA-Z0-9_가-힣.\-]+\|'
         variables = re.findall(var_pattern, text)
         
         # 임시 플레이스홀더로 치환
@@ -93,7 +93,11 @@ class BaseMarkdownParser:
     def parse_inline(self, text: str) -> str:
         """인라인 요소 파싱 (굵게, 기울임, 링크 등)"""
         text = self.escape_html(text)
-        
+
+        # ***굵은 기울임*** (3개 우선 처리)
+        text = re.sub(r'\*\*\*(.+?)\*\*\*', rf'{HTML_STRONG_OPEN}{HTML_EM_OPEN}\1{HTML_EM_CLOSE}{HTML_STRONG_CLOSE}', text)
+        text = re.sub(r'___(.+?)___', rf'{HTML_STRONG_OPEN}{HTML_EM_OPEN}\1{HTML_EM_CLOSE}{HTML_STRONG_CLOSE}', text)
+
         # **굵게** 또는 __굵게__
         text = re.sub(r'\*\*(.+?)\*\*', rf'{HTML_STRONG_OPEN}\1{HTML_STRONG_CLOSE}', text)
         text = re.sub(r'__(.+?)__', rf'{HTML_STRONG_OPEN}\1{HTML_STRONG_CLOSE}', text)
@@ -101,10 +105,10 @@ class BaseMarkdownParser:
         # *기울임* 또는 _기울임_
         text = re.sub(r'\*(.+?)\*', rf'{HTML_EM_OPEN}\1{HTML_EM_CLOSE}', text)
         text = re.sub(r'_(.+?)_', rf'{HTML_EM_OPEN}\1{HTML_EM_CLOSE}', text)
-        
+
         # [링크](URL)
         text = re.sub(r'\[([^\]]+)\]\(([^\)]+)\)', r'<a href="\2">\1</a>', text)
-        
+
         return text
     
     def parse_heading(self, line: str) -> Optional[str]:
@@ -235,8 +239,14 @@ class CustomComponentParser:
         while idx < len(lines):
             line = lines[idx].strip()
 
+            # 종료 태그 발견
             if line == '[/표]':
                 idx += 1
+                break
+
+            # h1/h2 제목을 만나면 자동 종료 (종료 태그 누락으로 간주)
+            if re.match(r'^#{1,2}\s+', line):
+                print(f"경고: 가로형 테이블의 종료 태그가 없어 제목에서 자동 종료되었습니다 (line {idx + 1})", file=sys.stderr)
                 break
 
             if line.startswith('-'):
@@ -245,6 +255,16 @@ class CustomComponentParser:
                 idx += 1
             else:
                 idx += 1
+
+        # 파일 끝까지 종료 태그를 찾지 못한 경우
+        if idx == len(lines):
+            last_line = lines[-1].strip() if lines else ''
+            if last_line != '[/표]':
+                print(f"경고: 가로형 테이블의 종료 태그 '[/표]'가 파일 끝까지 없습니다", file=sys.stderr)
+
+        # 빈 테이블 경고
+        if not rows:
+            print(f"경고: 빈 가로형 테이블이 생성됩니다", file=sys.stderr)
 
         # HTML 생성
         html = f'<table class="{CSS_TABLE_HORIZONTAL}">\n'
@@ -278,8 +298,7 @@ class CustomComponentParser:
         """
         세로형 테이블 파싱
 
-        형식: - 헤더| 값1| 값2| ...
-        (파이프로 구분된 여러 값 지원)
+        형식: - 헤더: 값 (콜론 권장) 또는 - 헤더| 값 (파이프 지원)
 
         Returns:
             (HTML, 소비한 라인 수)
@@ -290,8 +309,14 @@ class CustomComponentParser:
         while idx < len(lines):
             line = lines[idx].strip()
 
+            # 종료 태그 발견
             if line == '[/표]':
                 idx += 1
+                break
+
+            # h1/h2 제목을 만나면 자동 종료 (종료 태그 누락으로 간주)
+            if re.match(r'^#{1,2}\s+', line):
+                print(f"경고: 세로형 테이블의 종료 태그가 없어 제목에서 자동 종료되었습니다 (line {idx + 1})", file=sys.stderr)
                 break
 
             # 빈 줄은 건너뛰기
@@ -299,23 +324,43 @@ class CustomComponentParser:
                 idx += 1
                 continue
 
-            # - 헤더| 값 형식 파싱 (파이프로 분리)
+            # - 헤더: 값 또는 - 헤더| 값 형식 파싱
             if line.startswith('-'):
-                # 맨 앞의 '-' 제거 후 파이프로 분리
+                # 맨 앞의 '-' 제거
                 content = line[1:].strip()
-                parts = [p.strip() for p in content.split('|')]
+
+                # 가장 먼저 나타나는 구분자를 사용 (명시적 파이프가 콜론보다 우선)
+                colon_pos = content.find(':')
+                pipe_pos = content.find('|')
+
+                # 둘 다 없으면 헤더만
+                if colon_pos == -1 and pipe_pos == -1:
+                    parts = [content.strip(), '']
+                # 파이프만 있거나 파이프가 먼저 나타나면 파이프 사용
+                elif pipe_pos != -1 and (colon_pos == -1 or pipe_pos < colon_pos):
+                    parts = [p.strip() for p in content.split('|', 1)]  # 최대 1번만 분리
+                # 콜론만 있거나 콜론이 먼저 나타나면 콜론 사용
+                else:
+                    parts = [p.strip() for p in content.split(':', 1)]  # 최대 1번만 분리
 
                 if len(parts) >= 1:
                     header = parts[0]
-                    # 여러 값이 있으면 공백으로 결합하고 경고 출력
-                    if len(parts) > 2:
-                        print(f"경고: 세로형 테이블은 '헤더| 값' 형식을 권장합니다. 여러 값은 공백으로 결합됩니다: {line}", file=sys.stderr)
-                    value = ' '.join(parts[1:]) if len(parts) > 1 else ''
+                    value = parts[1] if len(parts) > 1 else ''
                     rows.append((header, value))
                 idx += 1
             else:
                 # 테이블이 아닌 라인을 만나면 중단하지 않고 건너뛰기
                 idx += 1
+
+        # 파일 끝까지 종료 태그를 찾지 못한 경우
+        if idx == len(lines):
+            last_line = lines[-1].strip() if lines else ''
+            if last_line != '[/표]':
+                print(f"경고: 세로형 테이블의 종료 태그 '[/표]'가 파일 끝까지 없습니다", file=sys.stderr)
+
+        # 빈 테이블 경고
+        if not rows:
+            print(f"경고: 빈 세로형 테이블이 생성됩니다", file=sys.stderr)
 
         # HTML 생성
         html = f'<table class="{CSS_TABLE_VERTICAL}">\n'
@@ -381,27 +426,83 @@ class CustomComponentParser:
         # 기본값은 secondary
         return CSS_BTN_SECONDARY.replace('btn-', '')
     
+    def _parse_csv_like(self, text: str) -> List[str]:
+        """
+        CSV 스타일 파싱: 콤마로 구분, 큰따옴표로 감싸면 내부 콤마 허용
+
+        예: a, "b, c", d → ["a", "b, c", "d"]
+
+        Args:
+            text: 파싱할 텍스트
+
+        Returns:
+            파싱된 파라미터 리스트
+        """
+        params = []
+        current = []
+        inside_quotes = False
+        escaped = False
+
+        for char in text:
+            if escaped:
+                current.append(char)
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                inside_quotes = not inside_quotes
+            elif char == ',' and not inside_quotes:
+                # 콤마를 만났고 인용 부호 밖이면 파라미터 구분
+                params.append(''.join(current).strip())
+                current = []
+            else:
+                current.append(char)
+
+        # 마지막 파라미터 추가
+        if current or params:  # 빈 문자열도 허용 (마지막이 콤마인 경우)
+            params.append(''.join(current).strip())
+
+        return params
+
     def parse_button(self, line: str) -> Optional[str]:
         """
         버튼 파싱
 
-        형식: [버튼, 레이블, URL, 스타일] 또는 [버튼, 레이블, URL] 또는 [버튼, 레이블]
+        형식: [버튼, 레이블, URL, 스타일]
+        큰따옴표로 감싸면 콤마 포함 가능: [버튼, "레이블, 콤마", URL]
 
         Returns:
             HTML 버튼 또는 None
         """
-        # 3개 파라미터: [버튼, 레이블, URL, 스타일]
-        match = re.match(r'^\[버튼,\s*([^,]+)(?:,\s*([^,]*))?(?:,\s*([^\]]*))?\]', line.strip())
-        if not match:
+        line = line.strip()
+
+        # [버튼, ...] 형식 확인
+        if not line.startswith('[버튼,') or not line.endswith(']'):
             return None
 
-        label = match.group(1).strip()
-        url = match.group(2).strip() if match.group(2) and match.group(2).strip() else '#'
-        style = match.group(3).strip() if match.group(3) and match.group(3).strip() else None
+        # [버튼, 와 ] 제거
+        content = line[5:-1].strip()  # "[버튼," 제거하고 "]" 제거
+
+        # CSV 스타일 파싱 (큰따옴표 지원)
+        params = self._parse_csv_like(content)
+
+        if not params:
+            return None
+
+        # 파라미터 추출
+        label = params[0] if len(params) > 0 else ''
+        url = params[1] if len(params) > 1 else '#'
+        style = params[2] if len(params) > 2 else None
+
+        # 빈 레이블 체크
+        if not label:
+            return None
 
         # 스타일 자동 결정
-        if not style:
+        if not style or not style.strip():
             style = self.detect_button_style(label)
+        else:
+            style = style.strip()
 
         return f'<a href="{url}" class="{CSS_BTN} btn-{style}">{self.base_parser.parse_inline(label)}</a>'
     
@@ -472,16 +573,32 @@ class CustomComponentParser:
         while idx < len(lines):
             line = lines[idx]
 
+            # 종료 태그 발견
             if line.strip() == f'[/{callout_type}]':
                 idx += 1
+                break
+
+            # h1/h2 제목을 만나면 자동 종료 (종료 태그 누락으로 간주)
+            if re.match(r'^#{1,2}\s+', line.strip()):
+                print(f"경고: 콜아웃 '{callout_type}'의 종료 태그가 없어 제목에서 자동 종료되었습니다 (line {idx + 1})", file=sys.stderr)
                 break
 
             content_lines.append(line)
             idx += 1
 
+        # 파일 끝까지 종료 태그를 찾지 못한 경우
+        if idx == len(lines):
+            last_line = lines[-1].strip() if lines else ''
+            if last_line != f'[/{callout_type}]':
+                print(f"경고: 콜아웃 '{callout_type}'의 종료 태그가 파일 끝까지 없습니다", file=sys.stderr)
+
         # 내용 파싱 (콜아웃 내부 플래그 설정)
         # 콜아웃 내부 파싱 시 중첩 방지
         content_html = self._parse_content_in_callout('\n'.join(content_lines))
+
+        # 빈 콜아웃 경고
+        if not content_lines or not ''.join(content_lines).strip():
+            print(f"경고: 빈 콜아웃 '{callout_type}'이 생성됩니다", file=sys.stderr)
 
         # HTML 생성
         html = f'<div class="{CSS_CALLOUT} callout-{css_type}">\n'
@@ -573,20 +690,16 @@ class TracXMarkdownParser:
         Returns:
             버튼이 래핑된 HTML
         """
-        # 이미 래핑된 버튼 그룹은 보호
-        # 연속된 버튼 패턴을 찾아서 래핑
-        # 패턴: 하나 이상의 <a> 태그 (class="btn"을 포함)
-        pattern = r'(?:<a\s+href="[^"]*"\s+class="btn[^"]*">[^<]*</a>)+'
+        # 1. 마커로 표시된 버튼 그룹을 btn-group으로 래핑
+        group_pattern = r'<!--BTN_GROUP_START-->(.*?)<!--BTN_GROUP_END-->'
+        html = re.sub(group_pattern, lambda m: f'{HTML_PARA_OPEN.replace("<p>", f"<p class=\"{CSS_BTN_GROUP}\">")}{m.group(1)}{HTML_PARA_CLOSE}', html, flags=re.DOTALL)
 
-        def wrap_buttons(match):
-            buttons = match.group(0)
-            # 이미 btn-group으로 래핑되어 있는지 확인
-            # (정규식 매칭 전에 이미 제외되므로 여기서는 단순 래핑)
-            return f'{HTML_PARA_OPEN.replace("<p>", f"<p class=\"{CSS_BTN_GROUP}\">")}{buttons}{HTML_PARA_CLOSE}'
+        # 2. 단일 버튼을 일반 p로 래핑 (이미 p로 래핑되지 않은 것만)
+        # <a> 태그가 <p> 안에 없는 경우만 래핑
+        single_button_pattern = r'(?<!<p>)(?<!<p class="btn-group">)(<a\s+href="[^"]*"\s+class="btn[^"]*">[^<]*</a>)(?!</p>)'
+        html = re.sub(single_button_pattern, lambda m: f'{HTML_PARA_OPEN}{m.group(1)}{HTML_PARA_CLOSE}', html)
 
-        # btn-group이 아직 없는 연속 버튼만 래핑
-        # 이미 <p class="btn-group">으로 감싸진 부분은 제외
-        return re.sub(pattern, wrap_buttons, html)
+        return html
     
     def parse_paragraph_block(self, lines: List[str], start_idx: int) -> Tuple[str, int]:
         """
@@ -685,12 +798,41 @@ class TracXMarkdownParser:
                     idx += consumed
                     continue
             
-            # 버튼
+            # 버튼 (연속된 버튼을 그룹으로 처리)
             if line.startswith('[버튼,'):
-                html = self.custom_parser.parse_button(line)
-                if html:
-                    html_blocks.append(html)
-                    idx += 1
+                button_group = []
+                btn_idx = idx
+
+                # 빈 줄 없이 연속된 버튼들을 수집
+                while btn_idx < len(lines):
+                    btn_line = lines[btn_idx].strip()
+
+                    # 빈 줄을 만나면 버튼 그룹 종료
+                    if not btn_line:
+                        break
+
+                    # 버튼이 아닌 다른 요소를 만나면 종료
+                    if not btn_line.startswith('[버튼,'):
+                        break
+
+                    # 버튼 파싱
+                    btn_html = self.custom_parser.parse_button(btn_line)
+                    if btn_html:
+                        button_group.append(btn_html)
+
+                    btn_idx += 1
+
+                # 버튼 그룹을 하나의 블록으로 추가 (여러 버튼이면 btn-group 마커 추가)
+                if button_group:
+                    if len(button_group) > 1:
+                        # 여러 버튼: btn-group으로 마킹 (실제 래핑은 wrap_consecutive_buttons에서)
+                        grouped_html = f'<!--BTN_GROUP_START-->{"".join(button_group)}<!--BTN_GROUP_END-->'
+                        html_blocks.append(grouped_html)
+                    else:
+                        # 단일 버튼: 그대로 추가
+                        html_blocks.append(button_group[0])
+
+                    idx = btn_idx
                     continue
             
             # 인용문
